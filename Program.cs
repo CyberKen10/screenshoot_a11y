@@ -26,8 +26,8 @@ internal sealed class Settings
     public bool CopyClipboard { get; set; } = true;
 }
 
-internal sealed record Job(string destination, string capture_id, DriveFolder? folder = null, string driveId = "", string webLink = "");
-internal sealed record HistoryItem(string Id, string State, string Folder, string Link, string Destination);
+internal sealed record Job(string destination, string capture_id, DriveFolder? folder = null, string driveId = "", string webLink = "", string? fileName = null);
+internal sealed record HistoryItem(string Id, string FileName, string State, string Folder, string Link, string Destination);
 internal sealed record SyncResult(int Copied, int Pending, string Error);
 
 internal static class Store
@@ -61,7 +61,27 @@ internal static class Store
 
     public static void Save(Settings settings) => WriteJson(SettingsPath, settings);
 
-    public static string Capture(Bitmap image, Settings settings)
+    public static string? PngName(string input)
+    {
+        var name = input.Trim();
+        if (name.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) name = name[..^4].TrimEnd();
+        if (name.Length is 0 or > 120 || name.EndsWith('.') ||
+            name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            System.Text.RegularExpressions.Regex.IsMatch(name.Split('.')[0].TrimEnd(),
+                @"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant))
+            return null;
+        return name + ".png";
+    }
+
+    static string FileName(Job? job, string id)
+    {
+        if (job?.fileName is not string fileName) return id + ".png";
+        if (PngName(fileName) != fileName) throw new IOException("Nombre de captura inválido.");
+        return fileName;
+    }
+
+    public static void Capture(Bitmap image, Settings settings, string fileName)
     {
         if (settings.Folder == null) throw new IOException("Valida una carpeta de Drive.");
         Directory.CreateDirectory(Captures);
@@ -69,10 +89,9 @@ internal static class Store
         var id = $"capture_{now:yyyyMMdd_HHmmss_fff}Z_{Guid.NewGuid():N}";
         var folder = Path.Combine(Captures, id);
         Directory.CreateDirectory(folder);
-        var png = Path.Combine(folder, id + ".png");
+        var png = Path.Combine(folder, fileName);
         image.Save(png, ImageFormat.Png);
-        WriteJson(Path.Combine(folder, "pending.json"), new Job(settings.Destination, id, settings.Folder));
-        return id;
+        WriteJson(Path.Combine(folder, "pending.json"), new Job(settings.Destination, id, settings.Folder, fileName: fileName));
     }
 
     public static async Task<SyncResult> Sync()
@@ -95,7 +114,7 @@ internal static class Store
                     job = job with { driveId = await Drive.GenerateId(job.folder) };
                     WriteJson(marker, job);
                 }
-                var png = Path.Combine(folder, job.capture_id + ".png");
+                var png = Path.Combine(folder, FileName(job, job.capture_id));
                 var result = await Drive.Upload(png, job.folder, job.driveId);
                 WriteJson(Path.Combine(folder, "copied.json"), job with { webLink = result.Link });
                 File.Delete(marker);
@@ -115,15 +134,16 @@ internal static class Store
             var id = Path.GetFileName(folder);
             try
             {
-                if (!File.Exists(Path.Combine(folder, id + ".png"))) throw new IOException("PNG no disponible.");
                 var copied = Path.Combine(folder, "copied.json");
                 var pending = Path.Combine(folder, "pending.json");
                 var job = File.Exists(copied) ? Read<Job>(copied) : File.Exists(pending) ? Read<Job>(pending) : null;
+                var fileName = FileName(job, id);
+                if (!File.Exists(Path.Combine(folder, fileName))) throw new IOException("PNG no disponible.");
                 var state = !string.IsNullOrEmpty(job?.webLink) ? "Subido a Drive" :
                     File.Exists(pending) ? "Pendiente" : "Solo local / versión anterior";
-                result.Add(new HistoryItem(id, state, folder, job?.webLink ?? "", job?.folder?.Name ?? ""));
+                result.Add(new HistoryItem(id, fileName, state, folder, job?.webLink ?? "", job?.folder?.Name ?? ""));
             }
-            catch { result.Add(new HistoryItem(id, "Incompleto (local)", folder, "", "")); }
+            catch { result.Add(new HistoryItem(id, "", "Incompleto (local)", folder, "", "")); }
         }
         return result.OrderByDescending(x => Directory.GetCreationTimeUtc(x.Folder)).ToList();
     }
@@ -249,47 +269,65 @@ internal sealed class CaptureApp : Form
     readonly ListView history = new() { View = View.Details, FullRowSelect = true, MultiSelect = false, Dock = DockStyle.Fill, AccessibleName = "Historial de capturas" };
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer retry = new() { Interval = 20000 };
-    bool busy, syncing, registered, exiting;
+    bool busy, syncing, registered, exiting, syncRequested;
+    readonly Button openDrive, openLocal, openDestination;
+    HistoryItem? SelectedItem => history.SelectedItems.Count == 0 ? null : history.SelectedItems[0].Tag as HistoryItem;
 
     public CaptureApp()
     {
         settings = Store.Load();
         Drive.Restore();
         activeFolder = settings.Folder?.AccountId == Drive.Session?.AccountId ? settings.Folder : null;
-        Text = "A11y Capture · Evidence collector";
+        Text = "A11y Capture · Capturas de pantalla";
         Font = new Font("Segoe UI", 10);
-        BackColor = Color.FromArgb(243, 246, 251);
-        MinimumSize = new Size(760, 490);
-        Size = new Size(960, 600);
+        BackColor = Color.FromArgb(243, 247, 249);
+        ForeColor = Color.FromArgb(24, 47, 64);
+        AutoScroll = true;
+        MinimumSize = new Size(760, 560);
+        Size = new Size(1040, 720);
         StartPosition = FormStartPosition.CenterScreen;
         Icon = SystemIcons.Application;
-        destination.Text = settings.Folder?.Link ?? "";
+        destination.Text = settings.Folder?.Link ?? settings.Destination;
         clipboard.Checked = settings.CopyClipboard;
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22), ColumnCount = 2, RowCount = 9 };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 148));
+        destination.PlaceholderText = "https://drive.google.com/drive/folders/…";
+        destination.Margin = new Padding(4, 9, 12, 4);
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20),
+            ColumnCount = 1, RowCount = 7, MinimumSize = new Size(680, 560) };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 9; i++)
-            layout.RowStyles.Add(i == 7 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
+        for (int i = 0; i < layout.RowCount; i++)
+            layout.RowStyles.Add(i == 5 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
 
-        var title = new Label { Text = "A11y Capture", Font = new Font("Segoe UI", 23, FontStyle.Bold), AutoSize = true, ForeColor = Color.FromArgb(19, 40, 67) };
-        Span(layout, title, 0);
-        Span(layout, new Label { Text = "Captura una región. Conserva el original. Envía la evidencia a Drive.", AutoSize = true, Margin = new Padding(3, 0, 3, 12) }, 1);
+        var header = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        header.Controls.Add(new Label { Text = "A11y Capture", Font = new Font(Font.FontFamily, 22, FontStyle.Bold), AutoSize = true }, 0, 0);
+        shortcut.Anchor = AnchorStyles.Right;
+        shortcut.BackColor = Color.FromArgb(214, 237, 234);
+        shortcut.Padding = new Padding(10, 6, 10, 6);
+        header.Controls.Add(shortcut, 1, 0);
+        layout.Controls.Add(header, 0, 0);
 
+        var drive = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, BackColor = Color.White,
+            Padding = new Padding(12, 8, 12, 10), ColumnCount = 1 };
+        drive.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        drive.Controls.Add(Heading("Google Drive"), 0, 0);
+        layout.Controls.Add(drive, 0, 2);
         var authRow = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
         authRow.Controls.Add(Button("Configurar OAuth", ImportCredentials));
         authRow.Controls.Add(Button("Iniciar sesión con Google", async () => await Login()));
         authRow.Controls.Add(Button("Desconectar", Logout));
         authRow.Controls.Add(accountLabel);
-        Span(layout, authRow, 2);
+        accountLabel.Margin = new Padding(10, 10, 3, 3);
+        drive.Controls.Add(authRow, 0, 1);
 
         var pathRow = new TableLayoutPanel { ColumnCount = 2, Dock = DockStyle.Fill, AutoSize = true };
         pathRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         pathRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         pathRow.Controls.Add(destination, 0, 0);
         pathRow.Controls.Add(Button("Validar y guardar", async () => await ValidateDestination()), 1, 0);
-        Field(layout, "Enlace Drive", pathRow, 3);
-        Span(layout, folderLabel, 4);
+        drive.Controls.Add(pathRow, 0, 2);
+        drive.Controls.Add(folderLabel, 0, 3);
         destination.TextChanged += (_, _) => { activeFolder = null; UpdateLabels(); };
 
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
@@ -297,30 +335,49 @@ internal sealed class CaptureApp : Form
         actions.Controls.Add(Button("Pantalla completa", async () => await Take(true)));
         actions.Controls.Add(delay);
         actions.Controls.Add(clipboard);
-        Span(layout, actions, 5);
+        actions.BackColor = Color.White;
+        actions.Padding = new Padding(12);
+        delay.Margin = clipboard.Margin = new Padding(14, 10, 3, 3);
+        layout.Controls.Add(actions, 0, 1);
+        layout.Controls.Add(Heading("Historial de capturas"), 0, 3);
 
         var toolbar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
-        toolbar.Controls.Add(shortcut);
-        toolbar.Controls.Add(Button("Reintentar pendientes", async () => await SyncNow()));
-        toolbar.Controls.Add(Button("Abrir destino", () => { if (activeFolder != null) OpenWeb(activeFolder.Link); }));
-        toolbar.Controls.Add(Button("Ver en Drive", () => { if (history.SelectedItems.Count > 0 && history.SelectedItems[0].Tag is HistoryItem h && h.Link.Length > 0) OpenWeb(h.Link); }));
-        toolbar.Controls.Add(Button("Ver original local", OpenSelected));
-        Span(layout, toolbar, 6);
 
-        history.Columns.Add("Estado", 170);
-        history.Columns.Add("Carpeta", 190);
+        toolbar.Controls.Add(Button("Reintentar pendientes", async () => await SyncNow()));
+        openDestination = Button("Abrir carpeta en Drive", () => { if (activeFolder != null) OpenWeb(activeFolder.Link); });
+        openDrive = Button("Ver PNG en Drive", () => { if (SelectedItem is { } item) OpenWeb(item.Link); });
+        openLocal = Button("Abrir carpeta local", OpenSelected);
+        toolbar.Controls.AddRange(new Control[] { openDestination, openDrive, openLocal });
+        layout.Controls.Add(toolbar, 0, 4);
+
+        history.HideSelection = false;
+        history.BorderStyle = BorderStyle.None;
+        history.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+        history.ShowItemToolTips = true;
+        history.Columns.Add("Estado", 180);
+        history.Columns.Add("Carpeta", 200);
         history.Columns.Add("Archivo PNG", 510);
+        history.Resize += (_, _) => history.Columns[2].Width = Math.Max(240,
+            history.ClientSize.Width - history.Columns[0].Width - history.Columns[1].Width - SystemInformation.VerticalScrollBarWidth);
         history.DoubleClick += (_, _) => OpenSelected();
-        Span(layout, history, 7);
+        history.SelectedIndexChanged += (_, _) => UpdateSelection();
+        UpdateSelection();
+        layout.Controls.Add(history, 0, 5);
         status.Height = 50;
-        Span(layout, status, 8);
+        status.Padding = new Padding(10, 4, 10, 4);
+        status.TextAlign = ContentAlignment.MiddleLeft;
+        status.BackColor = Color.FromArgb(223, 235, 244);
+        layout.Controls.Add(status, 0, 6);
         Controls.Add(layout);
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Capturar región", null, async (_, _) => await Take(false));
+        menu.Items.Add("Pantalla completa", null, async (_, _) => await Take(true));
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Mostrar A11y Capture", null, (_, _) => ShowWindow());
         menu.Items.Add("Salir", null, (_, _) => { exiting = true; Close(); });
         tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "A11y Capture · Ctrl+Alt+S", Visible = true, ContextMenuStrip = menu };
+        tray.BalloonTipClicked += (_, _) => ShowWindow();
         tray.DoubleClick += (_, _) => ShowWindow();
         Resize += (_, _) => { if (WindowState == FormWindowState.Minimized && !busy) Hide(); };
         FormClosing += (_, _) =>
@@ -333,25 +390,27 @@ internal sealed class CaptureApp : Form
         FormClosed += (_, _) => { tray.Dispose(); retry.Dispose(); menu.Dispose(); };
         retry.Tick += async (_, _) => await SyncNow();
         UpdateLabels();
+        status.Text = Drive.Session == null ? "Inicia sesión con Google para empezar." :
+            activeFolder == null ? "Valida una carpeta de Drive." : "Listo para capturar. Después de guardar, la aplicación queda junto al reloj.";
         Shown += async (_, _) => { RefreshHistory(); retry.Start(); await SyncNow(); };
     }
 
-    static void Span(TableLayoutPanel layout, Control control, int row)
-    {
-        layout.Controls.Add(control, 0, row);
-        layout.SetColumnSpan(control, 2);
-    }
+    Label Heading(string text) => new() { Text = text, AutoSize = true,
+        Font = new Font(Font.FontFamily, 12, FontStyle.Bold), Margin = new Padding(3, 6, 3, 4) };
 
-    static void Field(TableLayoutPanel layout, string label, Control control, int row)
+    void UpdateSelection()
     {
-        layout.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(3, 7, 3, 7) }, 0, row);
-        layout.Controls.Add(control, 1, row);
+        openLocal.Enabled = SelectedItem != null;
+        openDrive.Enabled = SelectedItem is { Link.Length: > 0 };
     }
 
     static Button Button(string title, Action action, bool primary = false)
     {
         var b = new Button { Text = title, AutoSize = true, Padding = new Padding(7, 4, 7, 4), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand };
-        if (primary) { b.BackColor = Color.FromArgb(24, 88, 171); b.ForeColor = Color.White; }
+        b.BackColor = Color.White;
+        b.FlatAppearance.BorderColor = Color.FromArgb(169, 187, 201);
+        b.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(0, 85, 82) : Color.FromArgb(230, 242, 245);
+        if (primary) { b.FlatAppearance.BorderSize = 0; b.BackColor = Color.FromArgb(0, 105, 99); b.ForeColor = Color.White; }
         b.Click += (_, _) => action();
         return b;
     }
@@ -384,6 +443,8 @@ internal sealed class CaptureApp : Form
 
     void UpdateLabels()
     {
+        openDestination.Enabled = activeFolder != null;
+        folderLabel.ForeColor = activeFolder == null ? Color.FromArgb(127, 75, 10) : Color.FromArgb(0, 102, 82);
         accountLabel.Text = Drive.Session == null ? "Sin sesión" : Drive.Session.Email;
         folderLabel.Text = activeFolder == null ? "Sin carpeta validada" : "Destino activo: " + activeFolder.Name;
     }
@@ -451,7 +512,13 @@ internal sealed class CaptureApp : Form
         catch (Exception ex) { status.Text = ex.Message; }
     }
 
-    void ShowWindow() { Show(); WindowState = FormWindowState.Normal; Activate(); }
+    void ShowWindow()
+    {
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        Activate();
+        RefreshHistory();
+    }
     void OpenFolder(string folder)
     {
         if (!Directory.Exists(folder)) { MessageBox.Show("La carpeta no está disponible."); return; }
@@ -465,18 +532,51 @@ internal sealed class CaptureApp : Form
             OpenFolder(item.Folder);
     }
 
+    string? AskName()
+    {
+        using var dialog = new Form
+        {
+            Text = "Nombre de la captura", Font = Font, TopMost = true,
+            StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog,
+            ShowInTaskbar = false, MinimizeBox = false, MaximizeBox = false,
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(14)
+        };
+        var panel = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.TopDown, WrapContents = false };
+        var input = new TextBox { Width = 370, AccessibleName = "Nombre de la captura", PlaceholderText = "Nombre del archivo" };
+        var hint = new Label { AutoSize = true, MaximumSize = new Size(370, 0) };
+        var save = Button("Guardar", () => dialog.DialogResult = DialogResult.OK, true);
+        var cancel = Button("Cancelar", () => dialog.DialogResult = DialogResult.Cancel);
+        var buttons = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Right };
+        buttons.Controls.AddRange(new Control[] { save, cancel });
+        panel.Controls.AddRange(new Control[] { input, hint, buttons });
+        dialog.Controls.Add(panel);
+        dialog.AcceptButton = save;
+        dialog.CancelButton = cancel;
+        void ValidateName()
+        {
+            save.Enabled = Store.PngName(input.Text) != null;
+            hint.Text = save.Enabled || input.Text.Length == 0 ? "Se añadirá la extensión .png." :
+                "Usa un nombre válido de Windows de hasta 120 caracteres.";
+        }
+        input.TextChanged += (_, _) => ValidateName();
+        ValidateName();
+        dialog.Shown += (_, _) => { dialog.Activate(); input.Focus(); };
+        return dialog.ShowDialog() == DialogResult.OK ? Store.PngName(input.Text) : null;
+    }
+
     async Task Take(bool entire)
     {
         if (busy || exiting || authenticating) return;
         if (activeFolder == null || activeFolder.AccountId != Drive.Session?.AccountId)
         {
-            ShowWindow();
-            MessageBox.Show(this, "Inicia sesión y valida primero una carpeta de Drive.");
+            status.Text = "Inicia sesión y valida primero una carpeta de Drive.";
+            if (!Visible) tray.ShowBalloonTip(3500, "A11y Capture", status.Text, ToolTipIcon.Warning);
             return;
         }
         busy = true;
         var config = Snapshot();
-        bool wasVisible = Visible && WindowState != FormWindowState.Minimized;
+        bool saved = false;
         try
         {
             Store.Save(config);
@@ -497,27 +597,35 @@ internal sealed class CaptureApp : Form
             }
 
             using var cropped = full.Clone(region, PixelFormat.Format24bppRgb);
-            var id = Store.Capture(cropped, config);
+            var fileName = AskName();
+            if (fileName == null || exiting) { status.Text = "Captura cancelada."; return; }
+            Store.Capture(cropped, config, fileName);
+            saved = true;
+            bool clipboardFailed = false;
             status.Text = "Original guardado localmente. Subiendo a Google Drive…";
             if (config.CopyClipboard)
             {
                 try { Clipboard.SetImage(cropped); }
-                catch { status.Text = "Original guardado. No se pudo copiar al portapapeles."; }
+                catch { clipboardFailed = true; status.Text = "Original guardado. No se pudo copiar al portapapeles."; }
             }
-            RefreshHistory();
-            if (!wasVisible) tray.ShowBalloonTip(2500, "Captura guardada", id, ToolTipIcon.Info);
-            await SyncNow();
+            if (Visible) RefreshHistory();
+            tray.ShowBalloonTip(2500, "Captura guardada", clipboardFailed
+                ? "No se pudo copiar al portapapeles. El PNG está guardado."
+                : "PNG guardado localmente. Doble clic en el icono junto al reloj para ver el historial.",
+                clipboardFailed ? ToolTipIcon.Warning : ToolTipIcon.Info);
         }
         catch (Exception ex)
         {
             status.Text = "Error: " + ex.Message;
-            if (!wasVisible) tray.ShowBalloonTip(3500, "A11y Capture", ex.Message, ToolTipIcon.Error);
+            if (!Visible && !exiting) tray.ShowBalloonTip(3500, "A11y Capture", ex.Message, ToolTipIcon.Error);
         }
         finally
         {
             busy = false;
-            if (wasVisible && !exiting) ShowWindow();
+            // Release the capture guard before waiting for Drive.
+            if (saved && syncing) syncRequested = true;
         }
+        if (saved && !syncing) await SyncNow();
     }
 
     async Task SyncNow()
@@ -526,15 +634,20 @@ internal sealed class CaptureApp : Form
         syncing = true;
         try
         {
-            var result = await Store.Sync();
+            int copied = 0;
+            SyncResult result;
+            do
+            {
+                syncRequested = false;
+                result = await Store.Sync();
+                copied += result.Copied;
+            } while (syncRequested && !exiting);
             if (exiting || IsDisposed) return;
             if (result.Pending > 0)
-                status.Text = $"{result.Pending} pendiente(s). Se reintenta automáticamente. {result.Error}";
-            else if (result.Copied > 0)
-                status.Text = $"{result.Copied} subida(s) y verificadas en Google Drive.";
-            else if (!busy && activeFolder == null)
-                status.Text = "Valida una carpeta de Google Drive para comenzar.";
-            RefreshHistory();
+                status.Text = $"Pendientes: {result.Pending}. Reintento automático. {result.Error}";
+            else if (copied > 0)
+                status.Text = $"Capturas verificadas en Google Drive: {copied}.";
+            if (copied > 0 && Visible) RefreshHistory();
         }
         catch (Exception ex) { if (!exiting) status.Text = "Error de copia: " + ex.Message; }
         finally { syncing = false; }
@@ -542,13 +655,25 @@ internal sealed class CaptureApp : Form
 
     void RefreshHistory()
     {
+        var selected = SelectedItem?.Id;
+        List<HistoryItem> items;
+        try { items = Store.History().Take(200).ToList(); }
+        catch (Exception ex) { status.Text = "No se pudo cargar el historial: " + ex.Message; return; }
         history.BeginUpdate();
         try
         {
             history.Items.Clear();
-            foreach (var h in Store.History().Take(200))
-                history.Items.Add(new ListViewItem(new[] { h.State, h.Destination, h.Id + ".png" }) { Tag = h });
+            foreach (var h in items)
+            {
+                var row = new ListViewItem(new[] { h.State, h.Destination, h.FileName })
+                {
+                    Tag = h, ToolTipText = h.FileName, UseItemStyleForSubItems = false,
+                    ForeColor = h.Link.Length > 0 ? Color.FromArgb(0, 104, 82) : Color.FromArgb(137, 74, 0)
+                };
+                history.Items.Add(row);
+                row.Selected = h.Id == selected;
+            }
         }
-        finally { history.EndUpdate(); }
+        finally { history.EndUpdate(); UpdateSelection(); }
     }
 }
