@@ -1,9 +1,7 @@
-using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace A11yCapture;
 
@@ -15,6 +13,8 @@ internal static class Program
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        using var mutex = new System.Threading.Mutex(true, "Local\\A11yCapture", out bool first);
+        if (!first) { MessageBox.Show("A11y Capture ya está abierto. Busca su icono junto al reloj."); return; }
         Application.Run(new CaptureApp());
     }
 }
@@ -22,20 +22,11 @@ internal static class Program
 internal sealed class Settings
 {
     public string Destination { get; set; } = "";
-    public string Project { get; set; } = "";
-    public string Issue { get; set; } = "";
-    public string Occurrence { get; set; } = "Main";
-    public string SourceUrl { get; set; } = "";
     public bool CopyClipboard { get; set; } = true;
 }
 
-internal sealed record Evidence(
-    string capture_id, string project, string issue_ref, string occurrence,
-    string source_url, string note, DateTimeOffset captured_at_utc,
-    string source_png, string sha256, int width, int height,
-    int screen_x, int screen_y, string schema_version = "1.0");
 internal sealed record Job(string destination, string capture_id);
-internal sealed record HistoryItem(string Id, string Project, string Issue, string State, string Folder);
+internal sealed record HistoryItem(string Id, string State, string Folder);
 internal sealed record SyncResult(int Copied, int Pending, string Error);
 
 internal static class Store
@@ -53,7 +44,7 @@ internal static class Store
         catch { return new Settings(); }
     }
 
-    public static T Read<T>(string path) =>
+    public static T Read<T>(string path) where T : class =>
         JsonSerializer.Deserialize<T>(File.ReadAllText(path)) ?? throw new IOException("JSON vacío: " + path);
 
     static void WriteJson<T>(string path, T value)
@@ -69,32 +60,22 @@ internal static class Store
 
     public static void Save(Settings settings) => WriteJson(SettingsPath, settings);
 
-    static string Safe(string text)
-    {
-        var s = Regex.Replace(text.Trim(), @"[^a-zA-Z0-9_-]+", "-").Trim('-');
-        return s.Length == 0 ? "unassigned" : s[..Math.Min(48, s.Length)];
-    }
-
     static string Hash(string path)
     {
         using var file = File.OpenRead(path);
         return Convert.ToHexString(SHA256.HashData(file)).ToLowerInvariant();
     }
 
-    public static string Capture(Bitmap image, Rectangle screenRegion, Settings settings, string note)
+    public static string Capture(Bitmap image, Settings settings)
     {
         if (string.IsNullOrWhiteSpace(settings.Destination)) throw new IOException("Selecciona un destino.");
         Directory.CreateDirectory(Captures);
         var now = DateTimeOffset.UtcNow;
-        var id = $"{Safe(settings.Project)}_{Safe(settings.Issue)}_{now:yyyyMMddTHHmmssfffZ}_{Guid.NewGuid():N}";
+        var id = $"capture_{now:yyyyMMdd_HHmmss_fff}Z_{Guid.NewGuid():N}";
         var folder = Path.Combine(Captures, id);
         Directory.CreateDirectory(folder);
         var png = Path.Combine(folder, id + ".png");
         image.Save(png, ImageFormat.Png);
-        var evidence = new Evidence(id, settings.Project.Trim(), settings.Issue.Trim(),
-            settings.Occurrence, settings.SourceUrl.Trim(), note.Trim(), now,
-            id + ".png", Hash(png), image.Width, image.Height, screenRegion.X, screenRegion.Y);
-        WriteJson(Path.Combine(folder, id + ".json"), evidence);
         WriteJson(Path.Combine(folder, "pending.json"), new Job(settings.Destination, id));
         return id;
     }
@@ -133,18 +114,10 @@ internal static class Store
                     throw new IOException("Identificador de captura inconsistente.");
                 if (!Directory.Exists(job.destination))
                     throw new IOException("Destino no disponible: " + job.destination);
-                var output = Path.Combine(job.destination, "originals");
-                Directory.CreateDirectory(output);
+                var output = job.destination;
                 var id = job.capture_id;
                 var png = Path.Combine(folder, id + ".png");
-                var manifest = Path.Combine(folder, id + ".json");
-                var evidence = Read<Evidence>(manifest);
-                if (evidence.capture_id != id || evidence.source_png != id + ".png" ||
-                    Hash(png) != evidence.sha256)
-                    throw new IOException("Integridad del original no verificada.");
                 CopyOriginal(png, Path.Combine(output, id + ".png"));
-                // Publish the manifest last. Drive itself may sync in another order.
-                CopyOriginal(manifest, Path.Combine(output, id + ".json"));
                 File.Move(marker, Path.Combine(folder, "copied.json"), true);
                 copied++;
             }
@@ -162,12 +135,12 @@ internal static class Store
             var id = Path.GetFileName(folder);
             try
             {
-                var evidence = Read<Evidence>(Path.Combine(folder, id + ".json"));
+                if (!File.Exists(Path.Combine(folder, id + ".png"))) throw new IOException("PNG no disponible.");
                 var state = File.Exists(Path.Combine(folder, "copied.json")) ? "Copiado al destino" :
                     File.Exists(Path.Combine(folder, "pending.json")) ? "Pendiente" : "Solo local";
-                result.Add(new HistoryItem(id, evidence.project, evidence.issue_ref, state, folder));
+                result.Add(new HistoryItem(id, state, folder));
             }
-            catch { result.Add(new HistoryItem(id, "", "", "Incompleto (local)", folder)); }
+            catch { result.Add(new HistoryItem(id, "Incompleto (local)", folder)); }
         }
         return result.OrderByDescending(x => Directory.GetCreationTimeUtc(x.Folder)).ToList();
     }
@@ -282,11 +255,6 @@ internal sealed class CaptureApp : Form
     const uint MOD_ALT = 1, MOD_CONTROL = 2, MOD_NOREPEAT = 0x4000;
     readonly Settings settings;
     readonly TextBox destination = new() { ReadOnly = true, Dock = DockStyle.Fill, AccessibleName = "Carpeta de destino" };
-    readonly TextBox project = new() { Dock = DockStyle.Fill, AccessibleName = "Proyecto" };
-    readonly TextBox issue = new() { Dock = DockStyle.Fill, AccessibleName = "Referencia de issue" };
-    readonly TextBox url = new() { Dock = DockStyle.Fill, AccessibleName = "URL de evidencia" };
-    readonly TextBox note = new() { Dock = DockStyle.Fill, AccessibleName = "Nota opcional" };
-    readonly ComboBox occurrence = new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = "Ocurrencia" };
     readonly CheckBox clipboard = new() { Text = "Copiar captura al portapapeles", AutoSize = true };
     readonly CheckBox delay = new() { Text = "Esperar 3 segundos", AutoSize = true };
     readonly Label status = new() { AutoSize = false, Dock = DockStyle.Fill, Text = "Selecciona una carpeta de Drive.", ForeColor = Color.FromArgb(28, 68, 105) };
@@ -302,23 +270,18 @@ internal sealed class CaptureApp : Form
         Text = "A11y Capture · Evidence collector";
         Font = new Font("Segoe UI", 10);
         BackColor = Color.FromArgb(243, 246, 251);
-        MinimumSize = new Size(700, 630);
-        Size = new Size(880, 760);
+        MinimumSize = new Size(660, 440);
+        Size = new Size(830, 510);
         StartPosition = FormStartPosition.CenterScreen;
         Icon = SystemIcons.Application;
         destination.Text = settings.Destination;
-        project.Text = settings.Project;
-        issue.Text = settings.Issue;
-        url.Text = settings.SourceUrl;
         clipboard.Checked = settings.CopyClipboard;
-        occurrence.Items.AddRange(new object[] { "Main", "OO", "Sin asignar" });
-        occurrence.SelectedItem = occurrence.Items.Contains(settings.Occurrence) ? settings.Occurrence : "Main";
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22), ColumnCount = 2, RowCount = 12 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22), ColumnCount = 2, RowCount = 7 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 148));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 12; i++)
-            layout.RowStyles.Add(i == 10 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
+        for (int i = 0; i < 7; i++)
+            layout.RowStyles.Add(i == 5 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
 
         var title = new Label { Text = "A11y Capture", Font = new Font("Segoe UI", 23, FontStyle.Bold), AutoSize = true, ForeColor = Color.FromArgb(19, 40, 67) };
         Span(layout, title, 0);
@@ -330,34 +293,27 @@ internal sealed class CaptureApp : Form
         pathRow.Controls.Add(destination, 0, 0);
         pathRow.Controls.Add(Button("Elegir carpeta", ChooseDestination), 1, 0);
         Field(layout, "Destino Drive", pathRow, 2);
-        Field(layout, "Proyecto", project, 3);
-        Field(layout, "Issue / ID", issue, 4);
-        Field(layout, "Ocurrencia", occurrence, 5);
-        Field(layout, "URL (opcional)", url, 6);
-        Field(layout, "Nota (opcional)", note, 7);
 
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
         actions.Controls.Add(Button("Capturar región", async () => await Take(false), true));
         actions.Controls.Add(Button("Pantalla completa", async () => await Take(true)));
         actions.Controls.Add(delay);
         actions.Controls.Add(clipboard);
-        Span(layout, actions, 8);
+        Span(layout, actions, 3);
 
         var toolbar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
         toolbar.Controls.Add(shortcut);
         toolbar.Controls.Add(Button("Reintentar pendientes", async () => await SyncNow()));
         toolbar.Controls.Add(Button("Abrir destino", () => OpenFolder(destination.Text)));
         toolbar.Controls.Add(Button("Ver original local", OpenSelected));
-        Span(layout, toolbar, 9);
+        Span(layout, toolbar, 4);
 
-        history.Columns.Add("Proyecto", 145);
-        history.Columns.Add("Issue", 125);
         history.Columns.Add("Estado", 170);
-        history.Columns.Add("ID de captura", 280);
+        history.Columns.Add("Archivo PNG", 540);
         history.DoubleClick += (_, _) => OpenSelected();
-        Span(layout, history, 10);
+        Span(layout, history, 5);
         status.Height = 50;
-        Span(layout, status, 11);
+        Span(layout, status, 6);
         Controls.Add(layout);
 
         var menu = new ContextMenuStrip();
@@ -422,9 +378,7 @@ internal sealed class CaptureApp : Form
 
     Settings Snapshot() => new()
     {
-        Destination = destination.Text, Project = project.Text, Issue = issue.Text,
-        Occurrence = occurrence.SelectedItem?.ToString() ?? "Sin asignar",
-        SourceUrl = url.Text, CopyClipboard = clipboard.Checked
+        Destination = destination.Text, CopyClipboard = clipboard.Checked
     };
 
     void ChooseDestination()
@@ -462,7 +416,6 @@ internal sealed class CaptureApp : Form
         }
         busy = true;
         var config = Snapshot();
-        var annotation = note.Text;
         bool wasVisible = Visible && WindowState != FormWindowState.Minimized;
         try
         {
@@ -471,7 +424,7 @@ internal sealed class CaptureApp : Form
             await Task.Delay(delay.Checked ? 3200 : 250);
             if (exiting) return;
             var bounds = SystemInformation.VirtualScreen;
-            using var full = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+            using var full = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
             using (var graphics = Graphics.FromImage(full))
                 graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size, CopyPixelOperation.SourceCopy);
 
@@ -483,16 +436,14 @@ internal sealed class CaptureApp : Form
                 region = picker.Selection;
             }
 
-            using var cropped = full.Clone(region, PixelFormat.Format32bppArgb);
-            var actual = new Rectangle(bounds.X + region.X, bounds.Y + region.Y, region.Width, region.Height);
-            var id = Store.Capture(cropped, actual, config, annotation);
+            using var cropped = full.Clone(region, PixelFormat.Format24bppRgb);
+            var id = Store.Capture(cropped, config);
             status.Text = "Original guardado localmente. Copiando al destino…";
             if (config.CopyClipboard)
             {
                 try { Clipboard.SetImage(cropped); }
                 catch { status.Text = "Original guardado. No se pudo copiar al portapapeles."; }
             }
-            note.Clear();
             RefreshHistory();
             if (!wasVisible) tray.ShowBalloonTip(2500, "Captura guardada", id, ToolTipIcon.Info);
             await SyncNow();
@@ -536,7 +487,7 @@ internal sealed class CaptureApp : Form
         {
             history.Items.Clear();
             foreach (var h in Store.History().Take(200))
-                history.Items.Add(new ListViewItem(new[] { h.Project, h.Issue, h.State, h.Id }) { Tag = h });
+                history.Items.Add(new ListViewItem(new[] { h.State, h.Id + ".png" }) { Tag = h });
         }
         finally { history.EndUpdate(); }
     }
